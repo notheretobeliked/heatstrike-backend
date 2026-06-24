@@ -188,6 +188,15 @@ add_action('rest_api_init', function () {
         },
         'permission_callback' => '__return_true',
     ));
+
+    // Frontend calls this (with the shared secret) to bump the live count after a
+    // confirmed-new signup. The frontend decides new-vs-returning by checking AN
+    // before submitting, so this endpoint just applies the increment.
+    register_rest_route('actionnetwork/v1', '/count/increment', array(
+        'methods' => 'POST',
+        'callback' => __NAMESPACE__ . '\\handle_count_increment',
+        'permission_callback' => '__return_true',
+    ));
     
     // Debug logging
     if ($result) {
@@ -198,30 +207,34 @@ add_action('rest_api_init', function () {
 }, 99); // Higher priority to ensure it runs after theme setup
 
 function handle_action_network_webhook($request) {
-    $data = $request->get_json_params();
-    
-    // Log the incoming webhook for debugging
-    error_log('Action Network webhook received: ' . json_encode($data));
-    
-    // Verify webhook signature if Action Network provides one
-    if (!verify_webhook_signature($request)) {
-        return new \WP_Error('invalid_signature', 'Invalid webhook signature', array('status' => 401));
-    }
-    
-    // Process the webhook
-    if (isset($data['action_type'])) {
-        switch ($data['action_type']) {
-            case 'person.subscribed':
-                increment_subscriber_count();
-                break;
-            case 'person.unsubscribed':
-                decrement_subscriber_count();
-                break;
-            // Handle other relevant actions
-        }
-    }
-    
+    // Counting now happens in the frontend submit flow, which checks Action Network
+    // for an existing subscriber BEFORE submitting and only then bumps the count via
+    // /count/increment. Signups through other channels (e.g. the AN-hosted form) are
+    // picked up by the hourly reconciliation crawl instead. This endpoint is kept as a
+    // harmless 200 so any AN-configured webhook doesn't log delivery failures, but it
+    // intentionally does NOT touch the count (doing so would double-count site signups).
+    error_log('Action Network webhook received (ignored — counting handled in submit flow): ' . json_encode($request->get_json_params()));
     return new \WP_REST_Response('OK', 200);
+}
+
+/**
+ * Apply a single increment to the live subscriber count.
+ *
+ * Called by the frontend after a confirmed-new signup, authenticated with the shared
+ * AN_COUNT_SECRET. The frontend has already decided new-vs-returning, so we just add 1.
+ */
+function handle_count_increment($request) {
+    $secret = defined('AN_COUNT_SECRET') ? AN_COUNT_SECRET : '';
+    $provided = (string) $request->get_header('X-Count-Secret');
+
+    // Fail closed: no secret configured, or mismatch → reject.
+    if ($secret === '' || !hash_equals($secret, $provided)) {
+        return new \WP_Error('forbidden', 'Invalid or missing secret', array('status' => 403));
+    }
+
+    increment_subscriber_count();
+
+    return new \WP_REST_Response(array('count' => (int) get_option('an_subscriber_count', 0)), 200);
 }
 
 /**

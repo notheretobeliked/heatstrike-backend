@@ -89,6 +89,8 @@ Config::define('DB_COLLATE', '');
 $table_prefix = env('DB_PREFIX') ?: 'wp_';
 Config::define('AN_KEY', env('AN_KEY'));
 Config::define('AN_WEBHOOK_SECRET', env('AN_WEBHOOK_SECRET'));
+// Shared secret the frontend uses to bump the live subscriber count after a new signup.
+Config::define('AN_COUNT_SECRET', env('AN_COUNT_SECRET'));
 
 
 if (env('DATABASE_URL')) {
