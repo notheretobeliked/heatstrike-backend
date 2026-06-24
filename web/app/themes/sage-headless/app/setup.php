@@ -440,19 +440,119 @@ function verify_count_with_api() {
     $last_verify = get_option('an_last_verify', 0);
     if (time() - $last_verify < 86400) return; // 24 hours
 
-    // Kick off a background recount; an_last_verify is stamped on completion.
-    start_subscriber_recount();
+    // Under WP-CLI / system cron there's no web-request timeout, so crawl the whole
+    // collection in one pass. In a web context fall back to the batched background job.
+    if (defined('WP_CLI') && WP_CLI) {
+        run_full_recount_blocking();
+    } else {
+        start_subscriber_recount();
+    }
 }
 
 /**
- * Schedule the verification cron job
+ * Crawl the entire /people collection synchronously and publish the count.
+ *
+ * Safe to run from WP-CLI or a system cron (no web-request timeout). The batched
+ * background job (start_subscriber_recount) exists for the web/admin path instead.
+ *
+ * @return int|false Total subscribers, or false on failure.
+ */
+function run_full_recount_blocking() {
+    $an_key = defined('AN_KEY') ? AN_KEY : '';
+    if (!$an_key) {
+        error_log('AN recount: no API key configured');
+        return false;
+    }
+
+    @set_time_limit(0);
+
+    $total = 0;
+    $pages = 0;
+    $url = 'https://actionnetwork.org/api/v2/people';
+
+    while ($url && $pages < AN_RECOUNT_MAX_PAGES) {
+        $response = wp_remote_get($url, [
+            'headers' => [
+                'OSDI-API-Token' => $an_key,
+                'Content-Type'   => 'application/json',
+            ],
+            'timeout' => 30,
+        ]);
+
+        if (is_wp_error($response)) {
+            error_log('AN recount network error: ' . $response->get_error_message());
+            return false;
+        }
+
+        $status_code = wp_remote_retrieve_response_code($response);
+        if ($status_code === 429) {
+            // Rate limited — back off and retry the same page.
+            sleep(2);
+            continue;
+        }
+        if ($status_code !== 200) {
+            error_log('AN recount: API returned status ' . $status_code);
+            return false;
+        }
+
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        if (!$data || !isset($data['_embedded']['osdi:people'])) {
+            break;
+        }
+
+        foreach ($data['_embedded']['osdi:people'] as $person) {
+            if (!empty($person['email_addresses']) && is_array($person['email_addresses'])) {
+                foreach ($person['email_addresses'] as $email) {
+                    if (($email['status'] ?? '') === 'subscribed') {
+                        $total++;
+                        break;
+                    }
+                }
+            }
+        }
+
+        $url = $data['_links']['next']['href'] ?? null;
+        $pages++;
+        usleep(250000); // stay under Action Network's 4 calls/sec limit
+    }
+
+    update_option('an_subscriber_count', $total);
+    update_option('an_subscriber_count_timestamp', time());
+    update_option('an_last_verify', time());
+    error_log("AN recount complete: $total subscribers across $pages pages");
+
+    return $total;
+}
+
+/**
+ * Schedule the verification cron job.
+ *
+ * Hooked to `init` (not `wp`) so it registers under WP-CLI, admin, and cron — a
+ * headless site gets little front-end traffic, where the `wp` hook would fire.
  */
 function schedule_subscriber_count_verification() {
     if (!wp_next_scheduled('verify_subscriber_count')) {
         wp_schedule_event(time(), 'daily', 'verify_subscriber_count');
     }
 }
-add_action('wp', __NAMESPACE__ . '\\schedule_subscriber_count_verification');
+add_action('init', __NAMESPACE__ . '\\schedule_subscriber_count_verification');
+
+/**
+ * WP-CLI: `wp heatstrike recount` — force a full subscriber recount now.
+ *
+ * The robust trigger for a headless site: put this on a system cron and it never
+ * depends on WP-Cron events being scheduled or loopback requests succeeding.
+ */
+if (defined('WP_CLI') && WP_CLI) {
+    \WP_CLI::add_command('heatstrike recount', function () {
+        \WP_CLI::log('Starting full Action Network subscriber recount…');
+        $count = run_full_recount_blocking();
+        if ($count === false) {
+            \WP_CLI::error('Recount failed — see the PHP error log for details.');
+        }
+        \WP_CLI::success("Subscriber count updated to {$count}.");
+    });
+}
 
 /**
  * Initialize subscriber count if it doesn't exist
