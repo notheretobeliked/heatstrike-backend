@@ -412,7 +412,7 @@ function process_recount_batch() {
         $state['updated'] = time();
         $pages_this_run++;
 
-        usleep(100000); // 0.1s, be gentle on the API
+        usleep(250000); // 0.25s — stay under Action Network's 4 calls/sec limit
     }
 
     update_option('an_recount_state', $state, false);
