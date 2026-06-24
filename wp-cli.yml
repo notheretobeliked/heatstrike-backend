@@ -3,6 +3,6 @@ server:
   docroot: web
 
 @prod:
-  ssh: forge@mick.heatstrike.uk:/home/forge/mick.heatstrike.uk/current
+  ssh: cleavr@mick.heatstrike.uk:/home/cleavr/mick.heatstrike.uk/current
 
 @dev: ''

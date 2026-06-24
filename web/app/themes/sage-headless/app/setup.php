@@ -272,74 +272,164 @@ function verify_webhook_signature($request) {
 }
 
 /**
- * Fetch actual count from Action Network API for verification
+ * Action Network subscriber recount.
+ *
+ * Counting every subscriber means walking the entire /people collection, which is
+ * far too slow to do inside a web request (it used to run inline on the admin page
+ * and hang the backend). Instead it runs as a resumable background job: each cron
+ * tick fetches a handful of pages, persists a running total + the next page URL, and
+ * reschedules itself until the collection is exhausted. No single request runs long.
  */
-function fetch_actual_count_from_api() {
-    $an_key = defined('AN_KEY') ? AN_KEY : '';
-    
-    if (!$an_key) {
+const AN_RECOUNT_HOOK = 'an_process_recount_batch';
+const AN_RECOUNT_BATCH_PAGES = 10;    // pages fetched per background tick
+const AN_RECOUNT_MAX_PAGES = 10000;   // hard safety bound against runaway pagination
+
+/**
+ * Begin (or restart) a full subscriber recount in the background.
+ *
+ * @param bool $force Start even if a crawl appears to be running.
+ * @return bool Whether a new crawl was started.
+ */
+function start_subscriber_recount($force = false) {
+    if (!defined('AN_KEY') || !AN_KEY) {
         error_log('No Action Network API key configured');
         return false;
     }
-    
-    $total_subscribers = 0;
-    $next_page_url = 'https://actionnetwork.org/api/v2/people';
-    $max_pages = 100; // Safety limit to prevent infinite loops
-    $page_count = 0;
-    
-    while ($next_page_url && $page_count < $max_pages) {
-        $response = wp_remote_get($next_page_url, [
+
+    $state = get_option('an_recount_state', []);
+
+    // Don't stack crawls: if one is genuinely active (touched in the last 10 min), skip.
+    if (!$force && !empty($state['running']) && (time() - ($state['updated'] ?? 0) < 600)) {
+        return false;
+    }
+
+    update_option('an_recount_state', [
+        'running'  => true,
+        'next_url' => 'https://actionnetwork.org/api/v2/people',
+        'total'    => 0,
+        'pages'    => 0,
+        'started'  => time(),
+        'updated'  => time(),
+        'finished' => 0,
+        'error'    => '',
+    ], false);
+
+    schedule_recount_tick();
+    return true;
+}
+
+/**
+ * Ensure a background tick is queued and nudge WP-Cron to run it now.
+ */
+function schedule_recount_tick($delay = 0) {
+    if (!wp_next_scheduled(AN_RECOUNT_HOOK)) {
+        wp_schedule_single_event(time() + $delay, AN_RECOUNT_HOOK);
+    }
+    spawn_cron();
+}
+
+/**
+ * Process one batch of pages, then reschedule until the collection is exhausted.
+ */
+add_action(AN_RECOUNT_HOOK, __NAMESPACE__ . '\\process_recount_batch');
+function process_recount_batch() {
+    $state = get_option('an_recount_state', []);
+    if (empty($state['running'])) {
+        return;
+    }
+
+    $an_key = defined('AN_KEY') ? AN_KEY : '';
+    if (!$an_key) {
+        $state['running'] = false;
+        $state['error'] = 'No Action Network API key configured';
+        update_option('an_recount_state', $state, false);
+        return;
+    }
+
+    @set_time_limit(120);
+    $pages_this_run = 0;
+
+    while (!empty($state['next_url'])
+        && $pages_this_run < AN_RECOUNT_BATCH_PAGES
+        && $state['pages'] < AN_RECOUNT_MAX_PAGES) {
+
+        $response = wp_remote_get($state['next_url'], [
             'headers' => [
                 'OSDI-API-Token' => $an_key,
-                'Content-Type' => 'application/json'
+                'Content-Type'   => 'application/json',
             ],
-            'timeout' => 30
+            'timeout' => 30,
         ]);
-        
+
+        // Transient network error: keep state, retry shortly without losing progress.
         if (is_wp_error($response)) {
-            error_log('Action Network API error: ' . $response->get_error_message());
-            return false;
+            error_log('AN recount network error: ' . $response->get_error_message());
+            $state['updated'] = time();
+            update_option('an_recount_state', $state, false);
+            schedule_recount_tick(60);
+            return;
         }
-        
+
         $status_code = wp_remote_retrieve_response_code($response);
+
+        // Rate limited: back off and resume from the same page.
         if ($status_code === 429) {
-            error_log('Action Network API rate limited during verification');
-            return false;
+            error_log('AN recount rate limited; backing off');
+            $state['updated'] = time();
+            update_option('an_recount_state', $state, false);
+            schedule_recount_tick(120);
+            return;
         }
-        
+
         if ($status_code !== 200) {
-            error_log('Action Network API returned status: ' . $status_code);
-            return false;
+            $state['running'] = false;
+            $state['error'] = 'Action Network API returned status ' . $status_code;
+            update_option('an_recount_state', $state, false);
+            error_log('AN recount aborted: ' . $state['error']);
+            return;
         }
-        
-        $body = wp_remote_retrieve_body($response);
-        $data = json_decode($body, true);
-        
+
+        $data = json_decode(wp_remote_retrieve_body($response), true);
         if (!$data || !isset($data['_embedded']['osdi:people'])) {
+            $state['next_url'] = null;
             break;
         }
-        
-        // Filter to only count people with subscribed email status
-        $people = $data['_embedded']['osdi:people'];
-        foreach ($people as $person) {
-            if (isset($person['email_addresses']) && is_array($person['email_addresses'])) {
+
+        // Count each person once if any of their emails is subscribed.
+        foreach ($data['_embedded']['osdi:people'] as $person) {
+            if (!empty($person['email_addresses']) && is_array($person['email_addresses'])) {
                 foreach ($person['email_addresses'] as $email) {
-                    if (isset($email['status']) && $email['status'] === 'subscribed') {
-                        $total_subscribers++;
-                        break; // Only count person once
+                    if (($email['status'] ?? '') === 'subscribed') {
+                        $state['total']++;
+                        break;
                     }
                 }
             }
         }
-        
-        $next_page_url = isset($data['_links']['next']['href']) ? $data['_links']['next']['href'] : null;
-        $page_count++;
-        
-        // Add a small delay to be respectful to the API
-        usleep(100000); // 0.1 seconds
+
+        $state['next_url'] = $data['_links']['next']['href'] ?? null;
+        $state['pages']++;
+        $state['updated'] = time();
+        $pages_this_run++;
+
+        usleep(100000); // 0.1s, be gentle on the API
     }
-    
-    return $total_subscribers;
+
+    update_option('an_recount_state', $state, false);
+
+    if (empty($state['next_url']) || $state['pages'] >= AN_RECOUNT_MAX_PAGES) {
+        // Done — publish the final count.
+        $state['running'] = false;
+        $state['finished'] = time();
+        update_option('an_recount_state', $state, false);
+        update_option('an_subscriber_count', $state['total']);
+        update_option('an_subscriber_count_timestamp', time());
+        update_option('an_last_verify', time());
+        error_log('AN recount complete: ' . $state['total'] . ' subscribers across ' . $state['pages'] . ' pages');
+    } else {
+        // More pages remain — continue on the next tick.
+        schedule_recount_tick();
+    }
 }
 
 // Daily verification cron
@@ -349,18 +439,9 @@ function verify_count_with_api() {
     // Only run this once per day to avoid rate limiting
     $last_verify = get_option('an_last_verify', 0);
     if (time() - $last_verify < 86400) return; // 24 hours
-    
-    // Fetch actual count from API (your existing logic)
-    $api_count = fetch_actual_count_from_api();
-    $cached_count = get_option('an_subscriber_count', 0);
-    
-    // If there's a significant difference, update and log
-    if ($api_count !== false && abs($api_count - $cached_count) > 5) {
-        update_option('an_subscriber_count', $api_count);
-        error_log("Subscriber count synced: $cached_count -> $api_count");
-    }
-    
-    update_option('an_last_verify', time());
+
+    // Kick off a background recount; an_last_verify is stamped on completion.
+    start_subscriber_recount();
 }
 
 /**
@@ -378,13 +459,11 @@ add_action('wp', __NAMESPACE__ . '\\schedule_subscriber_count_verification');
  */
 function initialize_subscriber_count() {
     if (get_option('an_subscriber_count', false) === false) {
-        // Run initial count fetch
-        $initial_count = fetch_actual_count_from_api();
-        if ($initial_count !== false) {
-            update_option('an_subscriber_count', $initial_count);
-            update_option('an_subscriber_count_timestamp', time());
-            error_log('Initial subscriber count set to: ' . $initial_count);
-        }
+        // Seed with 0 immediately, then populate via the background recount so the
+        // first request that hits this never blocks on a full API crawl.
+        update_option('an_subscriber_count', 0);
+        update_option('an_subscriber_count_timestamp', time());
+        start_subscriber_recount();
     }
 }
 add_action('after_setup_theme', __NAMESPACE__ . '\\initialize_subscriber_count');
@@ -437,20 +516,36 @@ function render_an_stats_page() {
     echo '</table>';
     
     if (current_user_can('manage_options')) {
-        echo '<p><a href="' . admin_url('options-general.php?page=an-stats&force_verify=1') . '" class="button">Force Verification</a></p>';
-        
+        // Starting force_verify kicks off the background recount, then redirects to a
+        // clean URL so refreshing the progress view doesn't keep restarting the crawl.
         if (isset($_GET['force_verify'])) {
-            $api_count = fetch_actual_count_from_api();
-            if ($api_count !== false) {
-                update_option('an_subscriber_count', $api_count);
-                update_option('an_subscriber_count_timestamp', time());
-                echo '<div class="notice notice-success"><p>Count updated to: ' . number_format($api_count) . '</p></div>';
-            } else {
-                echo '<div class="notice notice-error"><p>Failed to fetch count from API</p></div>';
+            start_subscriber_recount(true);
+            echo '<div class="notice notice-info"><p>Subscriber recount started in the background.</p></div>';
+            echo '<meta http-equiv="refresh" content="3; url=' . esc_url(admin_url('options-general.php?page=an-stats')) . '">';
+        }
+
+        $state = get_option('an_recount_state', []);
+
+        if (!empty($state['running'])) {
+            // Still crawling — show progress and auto-refresh; nudge cron each view.
+            schedule_recount_tick();
+            echo '<div class="notice notice-info"><p><strong>Recount in progress…</strong> '
+                . number_format($state['total'] ?? 0) . ' subscribers counted so far across '
+                . number_format($state['pages'] ?? 0) . ' pages.</p></div>';
+            echo '<p><em>This page refreshes automatically. You can safely navigate away — it keeps running in the background.</em></p>';
+            echo '<meta http-equiv="refresh" content="5">';
+        } else {
+            if (!empty($state['error'])) {
+                echo '<div class="notice notice-error"><p>Last recount failed: ' . esc_html($state['error']) . '</p></div>';
+            } elseif (!empty($state['finished'])) {
+                echo '<div class="notice notice-success"><p>Last recount finished '
+                    . esc_html(date('Y-m-d H:i:s', $state['finished'])) . ' — '
+                    . number_format($state['total'] ?? 0) . ' subscribers.</p></div>';
             }
+            echo '<p><a href="' . esc_url(admin_url('options-general.php?page=an-stats&force_verify=1')) . '" class="button button-primary">Force Full Recount</a></p>';
         }
     }
-    
+
     echo '</div>';
 }
 
