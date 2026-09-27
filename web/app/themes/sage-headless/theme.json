@@ -55,8 +55,8 @@
       }
     },
     "layout": {
-      "contentSize": "768px",
-      "wideSize": "1100px"
+      "contentSize": "856px",
+      "wideSize": "1300px"
     },
     "spacing": {
       "padding": true,
@@ -86,7 +86,7 @@
       "fontSizes": [
         {
           "name": "xs",
-          "size": "0.5rem",
+          "size": "0.75rem",
           "slug": "xs"
         },
         {
@@ -116,12 +116,12 @@
         },
         {
           "name": "3xl",
-          "size": "3.275rem",
+          "size": "1.875rem",
           "slug": "3xl"
         },
         {
           "name": "4xl",
-          "size": "4.313rem",
+          "size": "2.25rem",
           "slug": "4xl"
         },
         {
@@ -135,10 +135,6 @@
           "slug": "6xl"
         }
       ]
-    },
-    "layout": {
-      "contentSize": "856px",
-      "wideSize": "1300px"
     }
   }
 }

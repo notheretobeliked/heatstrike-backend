@@ -8,7 +8,7 @@ namespace App\Preview;
 add_post_type_support('page', 'revisions');
 
 /**
- * Get frontend URLs based on environment
+ * Get frontend URLs based on FRONTEND_HOST environment variable
  */
 function get_frontend_urls() {
     // Get FRONTEND_HOST from environment (set in .env)
@@ -159,25 +159,26 @@ add_filter('preview_post_link', function($preview_link, $post) {
     if (!is_user_logged_in()) {
         return $preview_link;
     }
-    
+
     $urls = get_frontend_urls();
     $frontend_url = $urls['frontend'];
-    
+
     // Generate preview token
     $token = generate_preview_token($post->ID);
-    
+
     if (!$token) {
+        error_log('preview_post_link: token generation failed');
         return $preview_link;
     }
     
-    // Create preview URL with token
+    // Create preview URL with token - routes to /preview in SvelteKit
     switch ($post->post_type) {
         case 'post':
-            return $frontend_url . '/?preview=true&p=' . $post->ID . '&token=' . $token;
+            return $frontend_url . '/preview?p=' . $post->ID . '&token=' . $token;
         case 'page':
-            return $frontend_url . '/?preview=true&page_id=' . $post->ID . '&token=' . $token;
+            return $frontend_url . '/preview?page_id=' . $post->ID . '&token=' . $token;
         default:
-            return $frontend_url . '/?preview=true&p=' . $post->ID . '&post_type=' . $post->post_type . '&token=' . $token;
+            return $frontend_url . '/preview?p=' . $post->ID . '&post_type=' . $post->post_type . '&token=' . $token;
     }
 }, 10, 2);
 
@@ -188,11 +189,16 @@ add_filter('page_link', function($link, $post_id, $sample) {
     if ($sample) { // This indicates it's a preview
         $urls = get_frontend_urls();
         $frontend_url = $urls['frontend'];
-        
+
         $token = generate_preview_token($post_id);
         if ($token) {
-            return $frontend_url . '/?preview=true&page_id=' . $post_id . '&token=' . $token;
+            return $frontend_url . '/preview?page_id=' . $post_id . '&token=' . $token;
         }
+    }
+    // Redirect "View Page" links in admin to frontend
+    if (is_admin() && !wp_doing_ajax()) {
+        $urls = get_frontend_urls();
+        return str_replace(home_url(), $urls['frontend'], $link);
     }
     return $link;
 }, 10, 3);
@@ -204,10 +210,10 @@ add_filter('get_sample_permalink', function($permalink, $post_id, $title, $name,
     if (is_admin()) {
         $urls = get_frontend_urls();
         $frontend_url = $urls['frontend'];
-        
+
         $token = generate_preview_token($post_id);
         if ($token && isset($permalink[0])) {
-            $preview_url = $frontend_url . '/?preview=true&';
+            $preview_url = $frontend_url . '/preview?';
             if ($post->post_type === 'page') {
                 $preview_url .= 'page_id=' . $post_id;
             } else {
@@ -259,6 +265,56 @@ add_action('rest_api_init', function() {
         'permission_callback' => '__return_true'
     ));
 });
+
+/**
+ * Early authentication via determine_current_user filter
+ * This runs before most WordPress authentication checks
+ * Priority 20 is after default authentication but before most plugins
+ */
+add_filter('determine_current_user', function($user_id) {
+    // Only process if no user is logged in yet
+    if ($user_id) {
+        return $user_id;
+    }
+
+    $token = get_preview_token_from_request();
+
+    if ($token) {
+        $token_data = get_transient('preview_token_' . $token);
+
+        if ($token_data && isset($token_data['user_id'])) {
+            return $token_data['user_id'];
+        }
+    }
+
+    return $user_id;
+}, 20);
+
+/**
+ * Helper function to extract preview token from request
+ */
+function get_preview_token_from_request() {
+    $token = null;
+
+    // Check for token in headers (case-insensitive)
+    if (function_exists('getallheaders')) {
+        $headers = getallheaders();
+        // Headers can be case-insensitive, check common variations
+        $token = $headers['X-Preview-Token'] ?? $headers['x-preview-token'] ?? $headers['X-PREVIEW-TOKEN'] ?? null;
+    }
+
+    // Fallback to $_SERVER (Apache/nginx normalize to HTTP_X_PREVIEW_TOKEN)
+    if (!$token && isset($_SERVER['HTTP_X_PREVIEW_TOKEN'])) {
+        $token = $_SERVER['HTTP_X_PREVIEW_TOKEN'];
+    }
+
+    // Check query parameter
+    if (!$token && isset($_GET['token'])) {
+        $token = $_GET['token'];
+    }
+
+    return $token;
+}
 
 /**
  * Add GraphQL authentication hook to validate preview tokens
@@ -380,18 +436,89 @@ add_filter('graphql_pre_resolve_field', function($result, $source, $args, $conte
 }, 10, 5);
 
 /**
- * Bypass WPGraphQL's is_private() check for revisions when preview-authenticated.
- *
- * WPGraphQL marks revision post types as private before the model is fully
+ * Allow revisions to be accessed via GraphQL for preview-authenticated users.
+ * WPGraphQL's native asPreview loads the revision post, but the Post model's
+ * is_private() check may fail if token-based auth capabilities aren't fully
  * initialized. This filter bypasses that check for revisions.
  */
 add_filter('graphql_pre_model_data_is_private', function($is_private, $model_name, $data) {
-    if ('PostObject' === $model_name && 'revision' === $data->post_type && is_preview_authenticated()) {
-        return false;
+    if ('PostObject' === $model_name && is_preview_authenticated()) {
+        if (in_array($data->post_type, ['revision', 'attachment'], true)) {
+            return false;
+        }
     }
-
     return $is_private;
 }, 10, 3);
+
+/**
+ * Fix ACF single image fields returning null in preview context.
+ *
+ * WPGraphQL's sanitize_post_stati() strips non-publish statuses when the
+ * current user can't edit_posts. Token-based preview auth doesn't set a
+ * real WordPress user (user remains 0), so attachments with 'inherit'
+ * status get filtered out. The Gallery resolver bypasses this by calling
+ * set_query_arg('post_status','any') after sanitization, but the Image
+ * resolver doesn't. This filter runs after sanitization and restores
+ * 'any' status for attachment queries during preview.
+ */
+add_filter('graphql_connection_query_args', function($query_args) {
+    if (
+        is_preview_authenticated()
+        && isset($query_args['post_type'])
+        && $query_args['post_type'] === 'attachment'
+    ) {
+        $query_args['post_status'] = 'any';
+    }
+    return $query_args;
+}, 10, 5);
+
+/**
+ * Redirect public (non-admin, non-API) requests to the frontend.
+ */
+add_action('template_redirect', function() {
+    // Don't redirect admin, AJAX, REST API, GraphQL, or cron requests
+    if (is_admin() || wp_doing_ajax() || wp_doing_cron()) {
+        return;
+    }
+    if (defined('REST_REQUEST') && REST_REQUEST) {
+        return;
+    }
+    // Don't redirect GraphQL or REST API endpoints
+    if (strpos($_SERVER['REQUEST_URI'], '/graphql') !== false) {
+        return;
+    }
+    if (strpos($_SERVER['REQUEST_URI'], '/wp-json/') !== false) {
+        return;
+    }
+    // Don't redirect robots.txt, sitemaps, or feeds
+    if (is_robots() || is_feed()) {
+        return;
+    }
+
+    $urls = get_frontend_urls();
+    $frontend_url = $urls['frontend'];
+    $path = wp_parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '/';
+
+    // Strip the /wp prefix if present (Bedrock structure)
+    $wp_base = wp_parse_url(home_url(), PHP_URL_PATH) ?: '';
+    if ($wp_base && strpos($path, $wp_base) === 0) {
+        $path = substr($path, strlen($wp_base)) ?: '/';
+    }
+
+    wp_redirect($frontend_url . $path, 301);
+    exit;
+});
+
+/**
+ * Modify "View" links for custom post types in admin to point to frontend
+ */
+add_filter('post_type_link', function($permalink, $post) {
+    if (is_admin() && !wp_doing_ajax()) {
+        $urls = get_frontend_urls();
+        return str_replace(home_url(), $urls['frontend'], $permalink);
+    }
+    return $permalink;
+}, 10, 2);
 
 /**
  * Add a custom REST endpoint for auth checking (optional, for debugging)
@@ -526,54 +653,6 @@ add_filter('graphql_post_object_connection_query_args', function($query_args, $s
 /**
  * Add a custom GraphQL debug field to check authentication in GraphQL context
  */
-/**
- * Redirect public (non-admin, non-API) requests to the frontend.
- */
-add_action('template_redirect', function() {
-    // Don't redirect admin, AJAX, REST API, GraphQL, or cron requests
-    if (is_admin() || wp_doing_ajax() || wp_doing_cron()) {
-        return;
-    }
-    if (defined('REST_REQUEST') && REST_REQUEST) {
-        return;
-    }
-    // Don't redirect GraphQL or REST API endpoints
-    if (strpos($_SERVER['REQUEST_URI'], '/graphql') !== false) {
-        return;
-    }
-    if (strpos($_SERVER['REQUEST_URI'], '/wp-json/') !== false) {
-        return;
-    }
-    // Don't redirect robots.txt, sitemaps, or feeds
-    if (is_robots() || is_feed()) {
-        return;
-    }
-
-    $urls = get_frontend_urls();
-    $frontend_url = $urls['frontend'];
-    $path = wp_parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '/';
-
-    // Strip the /wp prefix if present (Bedrock structure)
-    $wp_base = wp_parse_url(home_url(), PHP_URL_PATH) ?: '';
-    if ($wp_base && strpos($path, $wp_base) === 0) {
-        $path = substr($path, strlen($wp_base)) ?: '/';
-    }
-
-    wp_redirect($frontend_url . $path, 301);
-    exit;
-});
-
-/**
- * Modify "View" links for custom post types in admin to point to frontend
- */
-add_filter('post_type_link', function($permalink, $post) {
-    if (is_admin() && !wp_doing_ajax()) {
-        $urls = get_frontend_urls();
-        return str_replace(home_url(), $urls['frontend'], $permalink);
-    }
-    return $permalink;
-}, 10, 2);
-
 add_action('graphql_register_types', function() {
     register_graphql_field('RootQuery', 'debugAuth', [
         'type' => 'String',
