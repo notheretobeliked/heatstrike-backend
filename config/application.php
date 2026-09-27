@@ -87,11 +87,14 @@ Config::define('DB_HOST', env('DB_HOST') ?: 'localhost');
 Config::define('DB_CHARSET', 'utf8mb4');
 Config::define('DB_COLLATE', '');
 $table_prefix = env('DB_PREFIX') ?: 'wp_';
+
+/**
+ * Heat Strike: Action Network integration (subscriber count + signup webhook)
+ */
 Config::define('AN_KEY', env('AN_KEY'));
 Config::define('AN_WEBHOOK_SECRET', env('AN_WEBHOOK_SECRET'));
 // Shared secret the frontend uses to bump the live subscriber count after a new signup.
 Config::define('AN_COUNT_SECRET', env('AN_COUNT_SECRET'));
-
 
 if (env('DATABASE_URL')) {
     $dsn = (object) parse_url(env('DATABASE_URL'));
